@@ -111,7 +111,7 @@ public class Status {
         this.border = border ? 1 : 0;
     }
 
-    public void resize() {
+    public synchronized void resize() {
         resize(terminal.getSize());
     }
 
@@ -125,7 +125,7 @@ public class Status {
      *
      * @param size the new terminal character-grid size to apply
      */
-    public void resize(Size size) {
+    public synchronized void resize(Size size) {
         if (supported && isValid(size)) {
             int oldRows = display.rows;
             int oldColumns = display.columns;
@@ -166,12 +166,18 @@ public class Status {
                     if (newRows < oldRows) {
                         clearStart = Math.min(clearStart, Math.max(0, scrollRegion + 1 - effectiveLines));
                     }
-                    // Account for wrapped status lines when width decreased
-                    if (display.columns < oldColumns) {
-                        int wrappedPerLine = (oldColumns + display.columns - 1) / display.columns;
-                        int extraRows = (wrappedPerLine - 1) * effectiveLines;
-                        clearStart = Math.max(0, clearStart - extraRows);
-                    }
+                    // NOT adjusted for "wrapped status lines" when the width decreased. That compensation
+                    // pulled the start of this clearing band upwards by
+                    // (ceil(oldColumns / columns) - 1) * statusLines rows, which for a halved window with a
+                    // three-row bar is SIX rows above the bar -- straight through the application's own
+                    // output. Measured on an interpreted screen: halving the width of a 100-column window
+                    // erased two of the three answers that were on it, which is exactly the report "after
+                    // making it narrower I cannot see it any more".
+                    //
+                    // It is not merely too eager, it is unnecessary: a status row is padded to one column
+                    // less than the width and can no longer wrap at all (see the padding in update()), so
+                    // there are no extra rows for it to have wrapped into. The rows above the bar belong to
+                    // whoever wrote them and are never this object's to clear.
                     for (int row = clearStart; row < newRows; row++) {
                         terminal.puts(Capability.cursor_address, row, 0);
                         terminal.puts(Capability.clr_eol);
@@ -187,7 +193,7 @@ public class Status {
         }
     }
 
-    public void reset() {
+    public synchronized void reset() {
         if (supported) {
             display.reset();
             scrollRegion = display.rows;
@@ -195,18 +201,45 @@ public class Status {
         }
     }
 
-    public void redraw() {
+    public synchronized void redraw() {
         if (suspended) {
             return;
         }
         update(lines);
     }
 
-    public void hide() {
+    /**
+     * Draws the status lines again, without assuming anything about what is on screen.
+     *
+     * <p>{@link #redraw()} and {@link #update(List)} are <em>diffs</em>: they compare the lines they are
+     * given with the lines that were last written and emit only the difference. That is right as long as
+     * nothing else changes the screen — and terminals do. Windows reflows its screen buffer when the window
+     * is widened, joining rows it had marked as wrapped, which is every status row, because each one is
+     * padded to the last column. The status object is not told, so its idea of the screen still matches what
+     * it wrote, every later {@code update} computes an empty diff and emits nothing, and the joined rows stay
+     * on screen for the rest of the session. An application that notices such a thing — or simply cannot rule
+     * it out, for instance after the window has been resized — has no way to ask for a repaint: {@link
+     * #reset()} clears the model but also forgets the scroll region, so the next {@code update} believes it
+     * has to grow the status area and scrolls the screen to make room.
+     *
+     * <p>This method clears the model and nothing else, so the following write covers every reserved row and
+     * the scroll region stays as it is. It is deliberately <b>not</b> what {@code redraw()} does: that one is
+     * called from {@code LineReaderImpl.redisplay()} on every keystroke, where a diff is exactly what is
+     * wanted.
+     */
+    public synchronized void repaint() {
+        if (suspended) {
+            return;
+        }
+        display.reset();
+        update(lines);
+    }
+
+    public synchronized void hide() {
         update(Collections.emptyList());
     }
 
-    public void update(List<AttributedString> lines) {
+    public synchronized void update(List<AttributedString> lines) {
         update(lines, true);
     }
 
@@ -217,7 +250,7 @@ public class Status {
      * Returns <code>true</code> if the cursor may be misplaced and should
      * be updated.
      */
-    public void update(List<AttributedString> lines, boolean flush) {
+    public synchronized void update(List<AttributedString> lines, boolean flush) {
         if (!supported) {
             return;
         }
@@ -233,18 +266,33 @@ public class Status {
         if (border == 1 && !lines.isEmpty() && rows > 1) {
             lines.add(0, getBorderString(columns));
         }
-        // trim or complete lines to the full width
+        // Trim or complete the lines to the width that is safe to write, which is one column short of the
+        // terminal's -- never the full width.
+        //
+        // Writing the last column is what makes a status row WRAP when the reported width is not the screen's
+        // real width, and a window being dragged reports a width before it has applied it. A wrapped row takes
+        // two screen rows where the bar reserves one, so the bar's last row wraps past the bottom of the
+        // screen and SCROLLS it: the bar moves up and leaves a copy of itself above, one per bad render.
+        // Measured on a screen reporting eight columns more than it has: the state row came out with its first
+        // eight characters replaced by spaces. Reported from a Windows console as a screen carrying several
+        // complete bars at different widths, with some rules ending in the ellipsis below.
+        //
+        // Leaving the last column alone costs nothing now that every row is addressed rather than reached by
+        // wrapping (see addressesEveryRow) -- the padding no longer has to reach the margin for the next row to
+        // start in the right place. It also stops the terminal from marking the row as wrapped at all, which is
+        // what lets a reflow join it to its neighbour when the window is widened.
+        int usable = Math.max(1, columns - 1);
         for (int i = 0; i < lines.size(); i++) {
             AttributedString str = lines.get(i);
-            if (str.columnLength(terminal) > columns) {
-                str = new AttributedStringBuilder(columns)
-                        .append(lines.get(i).columnSubSequence(terminal, 0, columns - ellipsis.columnLength(terminal)))
+            if (str.columnLength(terminal) > usable) {
+                str = new AttributedStringBuilder(usable)
+                        .append(lines.get(i).columnSubSequence(terminal, 0, usable - ellipsis.columnLength(terminal)))
                         .append(ellipsis)
                         .toAttributedString();
-            } else if (str.columnLength(terminal) < columns) {
-                str = new AttributedStringBuilder(columns)
+            } else if (str.columnLength(terminal) < usable) {
+                str = new AttributedStringBuilder(usable)
                         .append(str)
-                        .append(' ', columns - str.columnLength(terminal))
+                        .append(' ', usable - str.columnLength(terminal))
                         .toAttributedString();
             }
             lines.set(i, str);
@@ -320,7 +368,7 @@ public class Status {
      * If the status was not already suspended, the lines
      * used by the status are cleared during this call.
      */
-    public void suspend() {
+    public synchronized void suspend() {
         if (!suspended) {
             suspended = true;
         }
@@ -332,7 +380,7 @@ public class Status {
      * If the status was suspended, the lines
      * used by the status will be drawn during this call.
      */
-    public void restore() {
+    public synchronized void restore() {
         if (suspended) {
             suspended = false;
             update(this.lines);
@@ -380,8 +428,38 @@ public class Status {
         }
 
         @Override
+        protected boolean addressesEveryRow() {
+            return true;
+        }
+
+        @Override
         protected int moveVisualCursorTo(int i1) {
             initCursor();
+            // Every reserved row is ADDRESSED, never reached by letting the previous one wrap. The rows are
+            // padded to the width the terminal REPORTS, so on a screen that is wider than that -- a window
+            // being dragged reports a width before it has applied it, and a terminal that reflows its buffer
+            // changes the screen without saying so -- the padding never reaches the right margin, nothing
+            // wraps, and the whole bar lands on one screen row with its overflow spilling into the scrollback
+            // above it, where nothing writes again. Measured on a screen reporting eight columns fewer than it
+            // has: rule, activity row and state row side by side on one line.
+            //
+            // EVERY move, not only the ones that land on a row start, and both narrower choices were
+            // measured and are wrong. Addressing rows at the top of the update loop makes every update --
+            // including one whose content has not changed -- save and restore the cursor, which interleaves
+            // with the line reader's own writes and cost the prompt its line (the typed text came out one
+            // character per screen row). Addressing only row starts leaves a row that shares a prefix with
+            // the one on screen unaddressed, and since relying on the wrap is off, the pending wrap of the
+            // row above is then never finished: the state row came out shifted one column, reading
+            // " state]" instead of "[state]". Every move being absolute is the only variant where the
+            // cursor is where this display believes it is; for a bar of a few rows that is a handful of
+            // bytes per update.
+            // columns1, NOT columns. The position space this class is handed counts columns + 1 per row --
+            // Display's own arithmetic throughout -- so dividing by columns puts row N at column N. Measured
+            // on an interpreted screen: rule at column 0, activity row at 1, state row at 2.
+            if (columns1 > 0 && cursorAddress(firstLine + i1 / columns1, i1 % columns1)) {
+                cursorPos = i1;
+                return i1;
+            }
             return super.moveVisualCursorTo(i1);
         }
 

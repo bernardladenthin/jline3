@@ -1330,10 +1330,21 @@ public class LineReaderImpl implements LineReader, Flushable {
                     display.resize(size);
                 } else {
                     // Status bars reserve terminal rows and need explicit resize
-                    // coordination; keep the existing redraw path for that mode.
+                    // coordination, so this mode does repaint. Reflow the EXISTING Display model rather
+                    // than replacing it: doDisplay() installs a fresh Display, which believes the screen is
+                    // empty and therefore paints the prompt and the buffer as NEW content instead of as a
+                    // diff -- once per size event, so a single window drag leaves a dozen copies of the edit
+                    // line on screen, side by side on a terminal without cursor_up such as windows-vtp.
                     size = newSize;
-                    doDisplay();
-                    status.resize(size);
+                    display.resize(size);
+                    // The status block is sized by the WINDOW, never by the buffer. On Windows the two differ
+                    // as a matter of course -- getSize() reports srWindow and getBufferSize() reports dwSize --
+                    // and newSize is the buffer size for a line reader, where a buffer wider than the window is
+                    // exactly what avoids a wrap while editing. A pinned region is positioned in window rows,
+                    // so padding its rows to the buffer width makes every one of them wrap onto a second
+                    // screen line and the block smears across the output. This is also what Status uses when
+                    // it is created (Status.getStatus).
+                    status.resize(terminal.getSize());
                     redisplay();
                 }
             }

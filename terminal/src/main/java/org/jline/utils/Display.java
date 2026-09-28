@@ -556,6 +556,15 @@ public class Display implements Sized {
                 AttributedString newLine =
                         lineIndex < newLines.size() ? newLines.get(lineIndex) : AttributedString.EMPTY;
                 currentPos = lineIndex * columns1;
+                // A display that addresses its own rows has nothing to compensate for here. The block
+                // below finishes a wrap the PREVIOUS row left pending -- on a terminal with
+                // eat_newline_glitch the cursor waits in the last column until one more character arrives,
+                // and that block spends this row's first character on it. A display that moves the cursor
+                // to the row itself cancels the pending wrap, so running it anyway spends the first
+                // character for nothing: measured as a state row reading "state]" instead of "[state]".
+                if (addressesEveryRow()) {
+                    wrapNeeded = false;
+                }
                 int curCol = currentPos;
                 // Track effective ranges instead of creating substrings
                 int oStart = 0;
@@ -1191,6 +1200,40 @@ public class Display implements Sized {
      * @param capability the terminal capability to emit
      * @return `true` if the capability sequence was emitted; `false` if unavailable
      */
+    /**
+     * Whether this display moves the cursor to each row it writes instead of relying on the terminal's
+     * automatic wrap.
+     *
+     * <p>Returns {@code false} here, which keeps the behaviour every display has always had: the rows are
+     * written one after another and the wrap at the right margin begins the next one. That holds exactly as
+     * long as {@link #columns} is the screen's real width. For a status bar it need not be — a window being
+     * dragged reports a width it has not applied yet, and a terminal that reflows its buffer changes the
+     * screen without telling anyone — and there a wrong width does not merely truncate: nothing wraps, every
+     * reserved row lands on ONE screen row side by side, and what that pushes past the window ends up in the
+     * scrollback above the bar, where nothing will ever overwrite it. See {@code Status.MovingCursorDisplay},
+     * which returns {@code true} and addresses each row in {@code moveVisualCursorTo}.
+     *
+     * @return whether the rows are addressed rather than reached by wrapping
+     */
+    protected boolean addressesEveryRow() {
+        return false;
+    }
+
+    /**
+     * Moves the cursor to an absolute position through this display's own output path.
+     *
+     * <p>For subclasses: {@code terminal.puts} writes to the terminal immediately, while the text of a
+     * line may be accumulating in this display's byte buffer, so mixing the two reorders the output. This
+     * one goes the same way the text does.
+     *
+     * @param row the screen row
+     * @param col the screen column
+     * @return whether the terminal can address the cursor at all
+     */
+    protected boolean cursorAddress(int row, int col) {
+        return puts(Capability.cursor_address, row, col);
+    }
+
     private boolean puts(Capability capability) {
         if (useByteMode) {
             String str = terminal.getStringCapability(capability);
